@@ -3,10 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
 import os
 from pathlib import Path
-from typing import Iterator, TypeAlias
+from typing import TypeAlias
 import zipfile
 
 os.environ.setdefault("TORCH_DISABLE_DYNAMO", "1")
@@ -14,14 +13,10 @@ os.environ.setdefault("TORCH_DISABLE_DYNAMO", "1")
 import torch
 from sklearn.model_selection import train_test_split
 
-from latent_diffusion.data import MRIVolumeDataset
 from latent_diffusion.losses import AutoencoderLoss
 from latent_diffusion.models import LatentAutoencoder3D
-from latent_diffusion.streaming import FOMO300KBatchStreamer, discover_fomo_datasets
+from latent_diffusion.streaming import MemberKeyPrefetchDatasetStream, discover_fomo_datasets
 from latent_diffusion.trainers import AutoencoderTrainer, AutoencoderTrainingConfig
-
-
-logger = logging.getLogger(__name__)
 
 MemberKey: TypeAlias = tuple[str, str, str]
 
@@ -33,7 +28,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--datasets-per-batch", type=int, default=5, help="Number of top-level PT datasets to stage at once")
     parser.add_argument("--conversion-workers", type=int, default=4, help="Workers used for NIfTI to PT conversion")
     parser.add_argument("--target-shape", type=int, nargs=3, metavar=("D", "H", "W"), default=None)
-    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--num-workers", type=int, default=0)
@@ -45,6 +40,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda", help="CUDA device to use, for example cuda or cuda:0")
     parser.add_argument("--checkpoint-dir", type=Path, default=Path("checkpoints/autoencoder"))
+    parser.add_argument("--keys-per-batch", type=int, default=32, help="Number of member keys (NIfTI items) per staged training batch")
+    parser.add_argument("--prefetch-batches", type=int, default=5, help="How many staged batches to keep prepared ahead of consumption")
+    parser.add_argument("--preparation-workers", type=int, default=4, help="Background workers that prepare staged batches in parallel")
     return parser.parse_args()
 
 
@@ -55,76 +53,6 @@ def _remove_nifti_suffix(path_str: str) -> str:
     if lower.endswith(".nii"):
         return path_str[:-4]
     return path_str
-
-
-def _pt_to_member_key(
-    path: Path,
-    tmp_root: Path,
-    nii_to_zip: dict[tuple[str, str], str],
-) -> MemberKey | None:
-    try:
-        relative = path.resolve().relative_to(tmp_root.resolve()).as_posix()
-    except ValueError:
-        return None
-    if not relative.endswith(".pt"):
-        return None
-    no_ext = relative[:-3]
-    if "/" not in no_ext:
-        return None
-    dataset, nii_path = no_ext.split("/", 1)
-    zip_path = nii_to_zip.get((dataset, nii_path))
-    if zip_path is None:
-        return None
-    return (dataset, zip_path, nii_path)
-
-
-class StagedMRIDatasetStream:
-    def __init__(
-        self,
-        streamer: FOMO300KBatchStreamer,
-        dataset_dirs: list[Path],
-        target_shape: tuple[int, int, int] | None,
-        allowed_member_keys: set[MemberKey] | None = None,
-        nii_to_zip: dict[tuple[str, str], str] | None = None,
-    ) -> None:
-        if allowed_member_keys is not None and nii_to_zip is None:
-            raise ValueError("nii_to_zip must be provided when allowed_member_keys is used")
-        self.streamer = streamer
-        self.dataset_dirs = dataset_dirs
-        self.target_shape = target_shape
-        self.allowed_member_keys = allowed_member_keys
-        self.nii_to_zip = nii_to_zip
-
-    def __iter__(self) -> Iterator[MRIVolumeDataset]:
-        staged_member_keys = self.allowed_member_keys if self.allowed_member_keys is not None else None
-        for staged_batch in self.streamer.iter_staged_batches(self.dataset_dirs, member_keys=staged_member_keys):
-            existing_paths = []
-            missing = 0
-            split_filtered = 0
-            for path in staged_batch.paths:
-                if not path.exists():
-                    missing += 1
-                    continue
-                if self.allowed_member_keys is not None:
-                    member_key = _pt_to_member_key(path, self.streamer.tmp_root, self.nii_to_zip)
-                    if member_key is None or member_key not in self.allowed_member_keys:
-                        split_filtered += 1
-                        continue
-                existing_paths.append(path)
-            if missing:
-                logger.warning(
-                    "Batch %s skipped %d missing staged files before dataset creation.",
-                    ",".join(staged_batch.dataset_names),
-                    missing,
-                )
-            if split_filtered:
-                logger.info(
-                    "Batch %s filtered %d files by train/val split membership.",
-                    ",".join(staged_batch.dataset_names),
-                    split_filtered,
-                )
-            if existing_paths:
-                yield MRIVolumeDataset(existing_paths, target_shape=self.target_shape)
 
 
 def _collect_real_nii_members(
@@ -276,10 +204,36 @@ def main() -> None:
             test_size=args.val_ratio,
             random_state=args.seed,
         )
+
+    train_stream = MemberKeyPrefetchDatasetStream(
+        source_root=args.source_root,
+        tmp_root=args.tmp_dir,
+        member_keys=train_member_keys,
+        target_shape=target_shape,
+        keys_per_batch=args.keys_per_batch,
+        prefetch_batches=args.prefetch_batches,
+        preparation_workers=args.preparation_workers,
+        keep_staged_files=False,
+        stream_name="train",
+    )
+    val_stream = None
+    if val_member_keys:
+        val_stream = MemberKeyPrefetchDatasetStream(
+            source_root=args.source_root,
+            tmp_root=args.tmp_dir,
+            member_keys=val_member_keys,
+            target_shape=target_shape,
+            keys_per_batch=args.keys_per_batch,
+            prefetch_batches=args.prefetch_batches,
+            preparation_workers=args.preparation_workers,
+            keep_staged_files=False,
+            stream_name="val",
+        )
+
     train_member_key_set = set(train_member_keys)
     val_member_key_set = set(val_member_keys)
-    train_nii_total = len(train_member_key_set)
-    val_nii_total = len(val_member_key_set)
+    train_nii_total = len(train_member_keys)
+    val_nii_total = len(val_member_keys)
 
     split_path = _member_split_path(args.checkpoint_dir)
     split_payload = {
@@ -310,13 +264,6 @@ def main() -> None:
     real_dataset_summary_path.write_text(json.dumps(real_dataset_summary, indent=2))
     print(f"Saved real dataset summary to {real_dataset_summary_path}")
 
-    streamer = FOMO300KBatchStreamer(
-        source_root=args.source_root,
-        tmp_root=args.tmp_dir,
-        datasets_per_batch=args.datasets_per_batch,
-        conversion_workers=args.conversion_workers,
-    )
-
     print(f"Discovered {len(dataset_dirs)} FOMO300K datasets under {args.source_root}")
 
     model = LatentAutoencoder3D(latent_channels=args.latent_channels)
@@ -343,20 +290,8 @@ def main() -> None:
     print(f"Training autoencoder on {train_nii_total} training files and {val_nii_total} validation files")
 
     history = trainer.fit_streaming(
-        train_dataset_factory=StagedMRIDatasetStream(
-            streamer,
-            dataset_dirs,
-            target_shape,
-            train_member_key_set,
-            nii_to_zip,
-        ),
-        val_dataset_factory=StagedMRIDatasetStream(
-            streamer,
-            dataset_dirs,
-            target_shape,
-            val_member_key_set,
-            nii_to_zip,
-        ) if val_member_key_set else None,
+        train_dataset_factory=train_stream,
+        val_dataset_factory=val_stream,
         checkpoint_dir=args.checkpoint_dir,
     )
 

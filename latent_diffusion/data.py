@@ -13,6 +13,7 @@ from torch.utils.data import Dataset
 
 
 SUPPORTED_EXTENSIONS = (".pt", ".nii", ".nii.gz")
+MAX_QUANTILE_SAMPLES = 2_000_000
 
 
 def discover_volume_paths(root: str | Path, pattern: str = "**/*") -> list[Path]:
@@ -29,7 +30,7 @@ def discover_volume_paths(root: str | Path, pattern: str = "**/*") -> list[Path]
 
 def split_paths(
     paths: Iterable[str | Path],
-    val_ratio: float = 0.1,
+    val_ratio: float = 0.001,
     seed: int = 42,
 ) -> tuple[list[Path], list[Path]]:
     normalized = [Path(path).expanduser().resolve() for path in paths]
@@ -108,8 +109,16 @@ def normalize_volume(tensor: torch.Tensor, clamp_percentiles: tuple[float, float
     if clamp_percentiles is not None:
         low_q, high_q = clamp_percentiles
         flat = tensor.flatten()
-        low = torch.quantile(flat, low_q / 100.0)
-        high = torch.quantile(flat, high_q / 100.0)
+        if flat.numel() > MAX_QUANTILE_SAMPLES:
+            # Large 3D volumes can exceed torch.quantile internal limits; use a
+            # deterministic-size random sample for robust percentile estimates.
+            sample_idx = torch.randint(0, flat.numel(), (MAX_QUANTILE_SAMPLES,), device=flat.device)
+            quantile_source = flat[sample_idx]
+        else:
+            quantile_source = flat
+
+        low = torch.quantile(quantile_source, low_q / 100.0)
+        high = torch.quantile(quantile_source, high_q / 100.0)
         if torch.isfinite(low) and torch.isfinite(high) and high > low:
             tensor = tensor.clamp(low.item(), high.item())
 

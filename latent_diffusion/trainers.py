@@ -18,7 +18,7 @@ from .losses import AutoencoderLoss
 
 @dataclass(slots=True)
 class AutoencoderTrainingConfig:
-    batch_size: int = 2
+    batch_size: int = 8
     epochs: int = 50
     learning_rate: float = 1e-4
     num_workers: int = 0
@@ -29,7 +29,7 @@ class AutoencoderTrainingConfig:
 
 @dataclass(slots=True)
 class DiffusionTrainingConfig:
-    batch_size: int = 2
+    batch_size: int = 8
     epochs: int = 100
     learning_rate: float = 1e-4
     num_workers: int = 0
