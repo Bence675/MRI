@@ -29,6 +29,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
 PREPROCESSING_REPO = REPO_ROOT / "asparagus_preprocessing"
+STAGING_ROOT = REPO_ROOT / ".preprocess_staging"
 if not PREPROCESSING_REPO.exists():
     raise FileNotFoundError(f"Expected asparagus_preprocessing subrepo at {PREPROCESSING_REPO}")
 
@@ -36,11 +37,23 @@ if str(PREPROCESSING_REPO) not in sys.path:
     sys.path.insert(0, str(PREPROCESSING_REPO))
 
 
+def _normalized_dataset_id(dataset_id: str) -> str:
+    return dataset_id if dataset_id.startswith("PT") else f"PT{dataset_id}"
+
+
+def _is_openneuro_dataset_root(path: Path) -> bool:
+    return path.name.startswith("ds") and len(path.name) == 8 and path.name[2:].isdigit()
+
+
+def get_output_task_dir(task_name: str) -> Path:
+    return Path(os.environ.get("ASPARAGUS_DATA", str(REPO_ROOT / "asparagus_data"))) / task_name
+
+
 def configure_environment(args: argparse.Namespace, task_name: str) -> None:
     os.environ["ASPARAGUS_SOURCE"] = args.source_dir
 
-    default_data_dir = str(REPO_ROOT / "asparagus_data" / task_name)
-    default_labels_dir = str(REPO_ROOT / "asparagus_raw_labels" / task_name)
+    default_data_dir = str(REPO_ROOT / "asparagus_data")
+    default_labels_dir = str(REPO_ROOT / "asparagus_raw_labels")
 
     os.environ.setdefault("ASPARAGUS_DATA", default_data_dir)
     os.environ.setdefault("ASPARAGUS_RAW_LABELS", default_labels_dir)
@@ -65,25 +78,41 @@ def ensure_unzipped_source(args: argparse.Namespace) -> str:
     if not zip_files:
         return str(source_dir)
 
-    extract_root = source_dir / "_unzipped"
+    dataset_id = _normalized_dataset_id(args.dataset_id)
+    if dataset_id == "PT030_OpenNeuro" and _is_openneuro_dataset_root(source_dir):
+        extract_root = STAGING_ROOT / dataset_id / source_dir.name
+    else:
+        extract_root = STAGING_ROOT / dataset_id / source_dir.name
     extract_root.mkdir(parents=True, exist_ok=True)
 
+    print(f"Found {len(zip_files)} zip archive(s) under {source_dir}", flush=True)
+    print(f"Staging extracted inputs in: {extract_root}", flush=True)
+
     for archive in zip_files:
-        target_dir = extract_root / archive.stem
+        relative_archive = archive.relative_to(source_dir)
+        target_dir = extract_root / relative_archive.parent / archive.stem
         if target_dir.exists():
             continue
+        print(f"Extracting {archive} -> {target_dir}", flush=True)
         with zipfile.ZipFile(archive, "r") as zf:
             zf.extractall(target_dir)
 
     return str(extract_root)
 
 
+def resolve_module_source_args(module_name: str, resolved_source_dir: str) -> tuple[str, str]:
+    resolved_path = Path(resolved_source_dir)
+
+    if module_name == "PT030_OpenNeuro" and _is_openneuro_dataset_root(resolved_path):
+        return str(resolved_path.parent.parent), resolved_path.parent.name
+
+    return str(resolved_path.parent), resolved_path.name
+
+
 def load_dataset_module(dataset_id: str):
     if not PREPROCESSING_REPO.exists():
         raise FileNotFoundError(f"asparagus_preprocessing subrepo is missing: {PREPROCESSING_REPO}")
-    module_name = dataset_id
-    if not module_name.startswith("PT"):
-        module_name = f"PT{dataset_id}"
+    module_name = _normalized_dataset_id(dataset_id)
 
     module_path = PREPROCESSING_REPO / "asparagus_preprocessing" / "datasets_pretraining" / f"{module_name}.py"
     if not module_path.exists():
@@ -118,22 +147,27 @@ def main() -> None:
     args = build_parser().parse_args()
     task_name = args.task_name or args.dataset_id
     configure_environment(args, task_name)
+    output_task_dir = get_output_task_dir(task_name)
 
     module = load_dataset_module(args.dataset_id)
     resolved_source_dir = ensure_unzipped_source(args)
+    module_path, module_subdir = resolve_module_source_args(module.__name__, resolved_source_dir)
 
     print(f"Using preprocessing module: {module.__name__}")
     print(f"Source root: {args.source_dir}")
     print(f"Subdir: {args.subdir or '(root)'}")
     print(f"Resolved source dir: {resolved_source_dir}")
+    print(f"Module path: {module_path}")
+    print(f"Module subdir: {module_subdir}")
     print(f"Output task: {task_name}")
+    print(f"Output directory: {output_task_dir}")
 
     if not hasattr(module, "main"):
         raise RuntimeError(f"Module {module.__name__} does not expose a main() entrypoint")
 
     module.main(
-        path=str(Path(resolved_source_dir).parent),
-        subdir=Path(resolved_source_dir).name,
+        path=module_path,
+        subdir=module_subdir,
         processes=args.processes,
         bidsify=args.bidsify,
         save_dset_metadata=args.save_dset_metadata,
